@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Invoice demo</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 1100px; margin: 0 auto; padding: 24px; color: #1f2a24; }
+  [hidden] { display: none !important; }
+  h1 { margin: 0 0 4px; }
+  h2 { font-size: 1.15rem; margin: 0 0 12px; }
+  #work { display: grid; grid-template-columns: 2fr 3fr; gap: 24px; margin: 24px 0; }
+  #work > * { min-width: 0; }
+  #photo { width: 100%; border: 1px solid #ccd5cf; border-radius: 6px; }
+  label { display: block; margin-bottom: 10px; }
+  input:not([type=file]) { width: 100%; padding: 7px; font: inherit; border: 1px solid #93a198; border-radius: 4px; }
+  table { width: 100%; border-collapse: collapse; margin: 12px 0; }
+  th, td { text-align: left; padding: 6px 4px; border-bottom: 1px solid #dde4df; overflow-wrap: anywhere; }
+  .scroll { overflow-x: auto; }
+  #form table { min-width: 480px; }
+  #form th:first-child { width: 36%; }
+  button { font: inherit; padding: 8px 18px; border: 1px solid #2c6b45; border-radius: 4px; background: #fff; color: #2c6b45; cursor: pointer; }
+  button.main { background: #2c6b45; color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  #errors { background: #fdeeec; color: #8c1d12; border-radius: 4px; padding: 12px 12px 12px 32px; margin: 0 0 16px; }
+  @media (max-width: 760px) { #work { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<h1>Supplier invoices</h1>
+<p>Choose a photo of an invoice. Claude reads it, the code checks it, and you decide.</p>
+<label>Invoice photo (JPG or PNG, 5 MB max)<br>
+  <input type="file" id="file" accept="image/jpeg,image/png">
+</label>
+<p id="message" role="status"></p>
+
+<section id="work" hidden>
+  <img id="photo" alt="The invoice you chose">
+  <div>
+    <div id="review" hidden>
+      <h2>All checks passed. Is this the same as the photo?</h2>
+      <div id="values"></div>
+      <button id="valid" class="main">Valid</button>
+      <button id="no">No</button>
+    </div>
+    <form id="form" hidden novalidate>
+      <h2>Correct the values</h2>
+      <ul id="errors" role="alert"></ul>
+      <label>Supplier <input name="supplier"></label>
+      <label>Invoice number <input name="invoiceNumber"></label>
+      <label>Date <input name="date" type="date"></label>
+      <div class="scroll"><table>
+        <thead><tr><th>Item</th><th>Quantity</th><th>Unit price</th><th>Line total</th><th></th></tr></thead>
+        <tbody id="items"></tbody>
+      </table></div>
+      <p><button type="button" id="add">Add item</button></p>
+      <label>Subtotal <input name="subtotal" type="number" step="any"></label>
+      <label>Tax (0 if none) <input name="tax" type="number" step="any"></label>
+      <label>Total <input name="total" type="number" step="any"></label>
+      <button class="main">Check again</button>
+    </form>
+  </div>
+</section>
+
+<section>
+  <h2>Saved invoices</h2>
+  <div id="list"></div>
+</section>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const ITEM_FIELDS = ['name', 'quantity', 'unitPrice', 'lineTotal'];
+const TEXT_FIELDS = ['supplier', 'invoiceNumber', 'date'];
+const NUMBER_FIELDS = ['subtotal', 'tax', 'total'];
+let invoice = null; // the last values checked by the server
+
+// --- Talking to the server ---
+
+async function request(url, options) {
+  const response = await fetch(url, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(response.status === 413 ? 'The photo is too big (5 MB max).' : data.message);
+  return data;
+}
+
+function sendInvoice(url, body) {
+  return request(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+// Shows a message and blocks the buttons while the work runs, so nothing is sent twice.
+async function run(message, work) {
+  const controls = document.querySelectorAll('button, input');
+  $('message').textContent = message;
+  controls.forEach((control) => (control.disabled = true));
+  try {
+    $('message').textContent = (await work()) ?? '';
+  } catch (error) {
+    $('message').textContent = error.message;
+  }
+  controls.forEach((control) => (control.disabled = false));
+}
+
+// --- Showing the invoice ---
+
+function showResult(result) {
+  invoice = result.invoice;
+  if (result.errors.length > 0) showForm(result.errors);
+  else showReview();
+}
+
+function showReview() {
+  const fields = [...TEXT_FIELDS, ...NUMBER_FIELDS].map((name) => [name, invoice[name]]);
+  const items = invoice.items.map((item) => ITEM_FIELDS.map((name) => item[name]));
+  $('values').replaceChildren(
+    makeTable(['Field', 'Value'], fields),
+    makeTable(['Item', 'Quantity', 'Unit price', 'Line total'], items),
+  );
+  $('form').hidden = true;
+  $('review').hidden = false;
+}
+
+function showForm(errors) {
+  for (const name of [...TEXT_FIELDS, ...NUMBER_FIELDS]) $('form').elements[name].value = invoice[name] ?? '';
+  $('items').replaceChildren(...invoice.items.map(makeItemRow));
+  $('errors').replaceChildren(...errors.map((error) => makeElement('li', error)));
+  $('errors').hidden = errors.length === 0;
+  $('review').hidden = true;
+  $('form').hidden = false;
+}
+
+function makeItemRow(item) {
+  const row = document.createElement('tr');
+  for (const name of ITEM_FIELDS) {
+    const input = document.createElement('input');
+    input.type = name === 'name' ? 'text' : 'number';
+    input.step = 'any';
+    input.value = item[name] ?? '';
+    input.dataset.field = name;
+    input.setAttribute('aria-label', name);
+    row.insertCell().append(input);
+  }
+  const remove = makeElement('button', '×');
+  remove.type = 'button';
+  remove.setAttribute('aria-label', 'Remove item');
+  remove.onclick = () => row.remove();
+  row.insertCell().append(remove);
+  return row;
+}
+
+// textContent, never innerHTML: text from a photo must not become code in the page.
+function makeElement(tag, text) {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  return element;
+}
+
+function makeTable(titles, rows) {
+  const table = document.createElement('table');
+  const makeRow = (tag, values) => {
+    const row = document.createElement('tr');
+    row.append(...values.map((value) => makeElement(tag, value)));
+    return row;
+  };
+  table.append(makeRow('th', titles), ...rows.map((row) => makeRow('td', row)));
+  return table;
+}
+
+// --- Reading the form ---
+
+const toNumber = (text) => (text === '' ? null : Number(text));
+
+function readForm() {
+  const fields = $('form').elements;
+  const result = { items: [...$('items').rows].map(readItemRow) };
+  for (const name of TEXT_FIELDS) result[name] = fields[name].value;
+  for (const name of NUMBER_FIELDS) result[name] = toNumber(fields[name].value);
+  return result;
+}
+
+function readItemRow(row) {
+  const item = {};
+  for (const input of row.querySelectorAll('input')) {
+    const name = input.dataset.field;
+    item[name] = name === 'name' ? input.value : toNumber(input.value);
+  }
+  return item;
+}
+
+// --- Saved invoices ---
+
+async function loadList() {
+  const saved = await request('/invoices');
+  const rows = saved.map((row) => [row.supplier, row.invoiceNumber, row.date, row.itemCount, row.total.toFixed(2)]);
+  $('list').replaceChildren(
+    rows.length ? makeTable(['Supplier', 'Number', 'Date', 'Items', 'Total'], rows) : makeElement('p', 'Nothing saved yet.'),
+  );
+}
+
+// --- Actions ---
+
+$('file').onchange = () => {
+  const photo = $('file').files[0];
+  if (!photo) return;
+  const body = new FormData();
+  body.append('photo', photo);
+  $('work').hidden = true;
+  run('Claude is reading the photo...', async () => {
+    const result = await request('/read', { method: 'POST', body });
+    $('photo').src = URL.createObjectURL(photo);
+    $('work').hidden = false;
+    showResult(result);
+  }).then(() => ($('file').value = ''));
+};
+
+$('form').onsubmit = (event) => {
+  event.preventDefault();
+  const values = readForm();
+  run('Checking...', async () => showResult(await sendInvoice('/check', values)));
+};
+
+$('add').onclick = () => $('items').append(makeItemRow({}));
+$('no').onclick = () => showForm([]);
+
+$('valid').onclick = () =>
+  run('Saving...', async () => {
+    const result = await sendInvoice('/save', invoice);
+    if (result.errors.length > 0) return showResult(result);
+    $('work').hidden = true;
+    await loadList();
+    return 'Invoice saved.';
+  });
+
+run('', loadList);
+</script>
+</body>
+</html>
